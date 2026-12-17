@@ -14,7 +14,7 @@
     html_favicon_url = "https://github.com/tauri-apps/tauri/raw/dev/app-icon.png"
 )]
 
-use fern::{Filter, FormatCallback};
+use fern::FormatCallback;
 use log::{LevelFilter, Record};
 use serde::Serialize;
 use serde_repr::{Deserialize_repr, Serialize_repr};
@@ -275,10 +275,13 @@ impl RotatingFile {
                   // exclude the current active file
                   && old_file_name != format!("{}.log", self.file_name)
                 {
-                    let date = old_file_name
+                    let rest = old_file_name
                         .strip_prefix(&self.file_name)?
-                        .strip_prefix("_")?
-                        .strip_suffix(".log")?;
+                        .strip_prefix("_")?;
+                    // count legacy `.log.bak` files too, so the keep cap holds for them
+                    let date = rest
+                        .strip_suffix(".log")
+                        .or_else(|| rest.strip_suffix(".log.bak"))?;
                     Some((path, date.to_string()))
                 } else {
                     None
@@ -298,23 +301,28 @@ impl RotatingFile {
     }
 
     fn rename_file_to_dated(&self) -> Result<(), Error> {
-        let to = self.dir.join(format!(
-            "{}_{}.log",
-            self.file_name,
-            self.timezone_strategy
-                .get_now()
-                .format(LOG_DATE_FORMAT)
-                .unwrap(),
-        ));
+        let date = self
+            .timezone_strategy
+            .get_now()
+            .format(LOG_DATE_FORMAT)
+            .unwrap();
+        let mut to = self.dir.join(format!("{}_{}.log", self.file_name, date));
         if to.is_file() {
-            // designated rotated log file name already exists
-            // highly unlikely but defensively handle anyway by adding .bak to filename
-            let mut to_bak = to.clone();
-            to_bak.set_file_name(format!(
-                "{}.bak",
-                to_bak.file_name().unwrap().to_string_lossy()
-            ));
-            fs::rename(&to, to_bak)?;
+            // designated rotated log file name already exists, e.g. two rotations
+            // within the same second. pick the first free `<name>_<date>_<n>.log`
+            // so no already-rotated file is overwritten and the name still ends
+            // in `.log` for remove_old_files to count it.
+            let mut n = 1u32;
+            loop {
+                let candidate = self
+                    .dir
+                    .join(format!("{}_{}_{}.log", self.file_name, date, n));
+                if !candidate.exists() {
+                    to = candidate;
+                    break;
+                }
+                n += 1;
+            }
         }
         fs::rename(&self.path, &to)?;
         Ok(())
@@ -395,13 +403,12 @@ pub enum TargetKind {
     Dispatch(fern::Dispatch),
 }
 
-type Formatter = dyn Fn(FormatCallback, &Arguments, &Record) + Send + Sync + 'static;
-
 /// A log target.
 pub struct Target {
     kind: TargetKind,
-    filters: Vec<Box<Filter>>,
-    formatter: Option<Box<Formatter>>,
+    // Create the dispatch lazily so [`Self::new`] can still be const
+    // TODO: Remove `const` from [`Self::new`] in v3
+    dispatch: Option<fern::Dispatch>,
 }
 
 impl Target {
@@ -410,31 +417,75 @@ impl Target {
     pub const fn new(kind: TargetKind) -> Self {
         Self {
             kind,
-            filters: Vec::new(),
-            formatter: None,
+            dispatch: None,
         }
+    }
+
+    fn configure(mut self, configure: impl FnOnce(fern::Dispatch) -> fern::Dispatch) -> Self {
+        self.dispatch = Some(configure(self.dispatch.unwrap_or_default()));
+        self
+    }
+
+    /// Sets this target's default log level. Ignored if the log record doesn't pass [`Builder`]'s level and filters.
+    ///
+    /// Defaults to [`LevelFilter::Trace`].
+    ///
+    /// Examples:
+    ///
+    /// ```
+    /// use log::LevelFilter;
+    /// use tauri_plugin_log::{Target, TargetKind};
+    ///
+    /// tauri_plugin_log::Builder::new()
+    ///     .clear_targets()
+    ///     .target(Target::new(TargetKind::Stdout).level(LevelFilter::Info))
+    ///     .target(Target::new(TargetKind::LogDir { file_name: None }).level(LevelFilter::Trace))
+    ///     # ;
+    /// ```
+    ///
+    /// Note the level and filter from the [`Builder`] applies first.
+    ///
+    /// ```
+    /// use log::LevelFilter;
+    /// use tauri_plugin_log::{Target, TargetKind};
+    ///
+    /// tauri_plugin_log::Builder::new()
+    ///     .clear_targets()
+    ///     .level(LevelFilter::Info)
+    ///     .target(Target::new(TargetKind::Stdout).level(LevelFilter::Info))
+    ///     // This will still be Info here!
+    ///     .target(Target::new(TargetKind::LogDir { file_name: None }).level(LevelFilter::Trace))
+    ///     # ;
+    /// ```
+    pub fn level(self, level_filter: impl Into<LevelFilter>) -> Self {
+        self.configure(|dispatch| dispatch.level(level_filter.into()))
+    }
+
+    /// Sets a per-target log level filter. Ignored if the log record doesn't pass [`Builder`]'s level and filters.
+    ///
+    /// See [`Self::level`] for examples and the [`fern::Dispatch::level_for`] for usage.
+    pub fn level_for(self, module: impl Into<Cow<'static, str>>, level: LevelFilter) -> Self {
+        self.configure(|dispatch| dispatch.level_for(module, level))
     }
 
     /// Adds a filter that can reject log records from being sent to this target. Multiple filters may be added by
     /// calling this method more than once.
     #[inline]
-    pub fn filter<F>(mut self, filter: F) -> Self
+    pub fn filter<F>(self, filter: F) -> Self
     where
         F: Fn(&log::Metadata) -> bool + Send + Sync + 'static,
     {
-        self.filters.push(Box::new(filter));
-        self
+        self.configure(|dispatch| dispatch.filter(filter))
     }
 
     /// Sets a formatter for log records sent to this target, overriding the [`Builder`]'s formatter for this
     /// target only.
     #[inline]
-    pub fn format<F>(mut self, formatter: F) -> Self
+    pub fn format<F>(self, formatter: F) -> Self
     where
         F: Fn(FormatCallback, &Arguments, &Record) + Send + Sync + 'static,
     {
-        self.formatter.replace(Box::new(formatter));
-        self
+        self.configure(|dispatch| dispatch.format(formatter))
     }
 }
 
@@ -767,14 +818,6 @@ impl Builder {
 
         // setup targets
         for target in targets {
-            let mut target_dispatch = fern::Dispatch::new();
-            for filter in target.filters {
-                target_dispatch = target_dispatch.filter(filter);
-            }
-            if let Some(formatter) = target.formatter {
-                target_dispatch = target_dispatch.format(formatter);
-            }
-
             let logger = match target.kind {
                 #[cfg(target_os = "android")]
                 TargetKind::Stdout | TargetKind::Stderr => fern::Output::call(android_logger::log),
@@ -848,9 +891,7 @@ impl Builder {
                 }
                 TargetKind::Dispatch(dispatch) => dispatch.into(),
             };
-            target_dispatch = target_dispatch.chain(logger);
-
-            dispatch = dispatch.chain(target_dispatch);
+            dispatch = dispatch.chain(target.dispatch.unwrap_or_default().chain(logger));
         }
 
         Ok(dispatch.into_log())
@@ -922,4 +963,122 @@ pub fn attach_logger(
     log::set_boxed_logger(log)?;
     log::set_max_level(max_level);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_log_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tauri-plugin-log-test-{}-{}",
+            tag,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn remove_old_files_counts_log_bak_files() {
+        let dir = temp_log_dir("bak");
+        let file_name = "repro".to_string();
+        for name in [
+            "repro.log",
+            "repro_2026-10-14_12-38-13.log",
+            "repro_2026-10-14_12-38-14.log.bak",
+            "repro_2026-10-14_12-38-19.log",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let rotator = RotatingFile::new(
+            &dir,
+            file_name,
+            u64::MAX,
+            RotationStrategy::KeepSome(2),
+            TimezoneStrategy::UseUtc,
+            FileOpenStrategy::Append,
+        )
+        .unwrap();
+        rotator.remove_old_files(2).unwrap();
+        let mut remaining: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        // active file plus at most 2 rotated files, oldest removed first
+        assert_eq!(
+            remaining,
+            vec![
+                "repro.log",
+                "repro_2026-10-14_12-38-14.log.bak",
+                "repro_2026-10-14_12-38-19.log"
+            ]
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn same_second_rotation_never_overwrites() {
+        let dir = temp_log_dir("collision");
+        let file_name = "repro".to_string();
+        let rotator = RotatingFile::new(
+            &dir,
+            file_name.clone(),
+            u64::MAX,
+            RotationStrategy::KeepSome(10),
+            TimezoneStrategy::UseUtc,
+            FileOpenStrategy::Append,
+        )
+        .unwrap();
+        // occupy the name the rotation would pick for the current second,
+        // retrying across a second boundary so the test never flakes
+        let mut occupied = None;
+        for _ in 0..3 {
+            let candidate = dir.join(format!(
+                "{}_{}.log",
+                file_name,
+                TimezoneStrategy::UseUtc
+                    .get_now()
+                    .format(LOG_DATE_FORMAT)
+                    .unwrap()
+            ));
+            fs::write(&candidate, b"first").unwrap();
+            // if the second ticked over between naming and writing, retry
+            let fresh = dir.join(format!(
+                "{}_{}.log",
+                file_name,
+                TimezoneStrategy::UseUtc
+                    .get_now()
+                    .format(LOG_DATE_FORMAT)
+                    .unwrap()
+            ));
+            if candidate == fresh {
+                occupied = Some(candidate);
+                break;
+            }
+            fs::remove_file(&candidate).ok();
+        }
+        let occupied = occupied.expect("could not pin the current second");
+        fs::write(&rotator.path, b"second").unwrap();
+        rotator.rename_file_to_dated().unwrap();
+        // the pre-existing rotated file is untouched
+        assert_eq!(fs::read(&occupied).unwrap(), b"first");
+        // the active file moved to a fresh `.log` name
+        assert!(!rotator.path.exists());
+        let rotated: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != &occupied.file_name().unwrap().to_string_lossy())
+            .collect();
+        assert_eq!(rotated.len(), 1);
+        assert!(rotated[0].ends_with(".log"));
+        assert_eq!(fs::read(dir.join(&rotated[0])).unwrap(), b"second");
+        fs::remove_dir_all(&dir).ok();
+    }
 }
